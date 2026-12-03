@@ -146,6 +146,7 @@
   "error.auth_failed": "Wrong username or password. iCloud needs an app-specific password, not your Apple ID password.",
   "error.network": "Can't reach the server. Check your connection.",
   "error.timeout": "The server took too long to answer.",
+  "error.cross_origin_redirect": "The server redirected the request to another site. It was not sent there.",
   "error.tls_error": "Secure connection failed (certificate problem).",
   "error.not_found": "Nothing found at that address.",
   "error.forbidden": "The server refused access.",

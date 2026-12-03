@@ -146,6 +146,7 @@
   "error.auth_failed": "Identifiant ou mot de passe incorrect. iCloud demande un mot de passe pour app, pas celui de l'identifiant Apple.",
   "error.network": "Impossible de joindre le serveur. Vérifie la connexion.",
   "error.timeout": "Le serveur a mis trop de temps à répondre.",
+  "error.cross_origin_redirect": "Le serveur a redirigé la requête vers un autre site. Elle n'y a pas été envoyée.",
   "error.tls_error": "La connexion sécurisée a échoué (problème de certificat).",
   "error.not_found": "Rien trouvé à cette adresse.",
   "error.forbidden": "Le serveur a refusé l'accès.",

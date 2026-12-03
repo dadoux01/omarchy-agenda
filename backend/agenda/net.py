@@ -7,13 +7,20 @@ holding calendar passwords, so redirects are followed here by hand:
 * only https:// is ever contacted;
 * credentials are attached only to hosts inside the account's scope (the
   configured server's own domain, e.g. *.icloud.com for caldav.icloud.com);
-* responses are capped in size and every request has a timeout.
+* a request with a body, or any method but GET/HEAD, follows a redirect
+  only to a host inside that same scope, so a CalDAV body or a login form
+  is never replayed to another origin;
+* responses are capped in size, every socket operation has a timeout, and
+  the whole exchange (redirects included) has an overall deadline after
+  which the connection is cut, so a stalled server cannot hold the worker.
 """
 
 import http.client
 import ipaddress
 import socket
 import ssl
+import threading
+import time
 import urllib.parse
 
 from . import USER_AGENT
@@ -21,6 +28,7 @@ from . import USER_AGENT
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 MAX_REDIRECTS = 5
 REDIRECT_CODES = (301, 302, 303, 307, 308)
+SAFE_METHODS = ("GET", "HEAD")
 
 # Multi-host provider domains whose per-user regional endpoints live under
 # subdomains (e.g. caldav.icloud.com -> p42-caldav.icloud.com).
@@ -141,17 +149,19 @@ def _ssl_context():
 
 
 def request(method, url, headers=None, body=None, auth=None, scope=None,
-            timeout=12, max_bytes=MAX_RESPONSE_BYTES):
+            timeout=12, max_bytes=MAX_RESPONSE_BYTES, deadline=None):
     """Send one request, following redirects under the rules above.
 
     `auth` is a full Authorization header value. `scope` defaults to the
-    scope of the first URL.
+    scope of the first URL. `timeout` bounds each socket operation;
+    `deadline` (seconds, default 3 x timeout) bounds the whole exchange.
     """
     if isinstance(body, str):
         body = body.encode("utf-8")
     if scope is None:
         scope = auth_scope(url)
     ctx = _ssl_context()
+    end = time.monotonic() + (deadline if deadline else 3 * timeout)
 
     initial_host = _host_detail(url)
     # A server on the local network may redirect within it; a public one may
@@ -165,6 +175,9 @@ def request(method, url, headers=None, body=None, auth=None, scope=None,
         if (hop > 0 and not initial_internal and host.lower() != initial_host
                 and _is_internal_host(host, resolve=True)):
             raise NetError("insecure_url", host)
+        sensitive = body is not None or method.upper() not in SAFE_METHODS
+        if hop > 0 and sensitive and not host_in_scope(host, scope):
+            raise NetError("cross_origin_redirect", host)
         port = parts.port or 443
         path = parts.path or "/"
         if parts.query:
@@ -176,9 +189,32 @@ def request(method, url, headers=None, body=None, auth=None, scope=None,
         if auth and host_in_scope(host, scope):
             send_headers["Authorization"] = _clean_headers({"Authorization": auth})["Authorization"]
 
-        conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
+        left = end - time.monotonic()
+        if left <= 0:
+            raise NetError("timeout", host)
+        conn = http.client.HTTPSConnection(host, port, timeout=min(timeout, left), context=ctx)
+        # Per-operation timeouts do not stop a server that drips a byte at a
+        # time; at the deadline the watchdog shuts the socket down, which
+        # wakes any blocked read.
+        expired = threading.Event()
+        held = {}
+
+        def cut():
+            expired.set()
+            sock = held.get("sock")
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        watchdog = threading.Timer(left, cut)
+        watchdog.daemon = True
+        watchdog.start()
         try:
             conn.request(method, path, body=body, headers=send_headers)
+            held["sock"] = getattr(conn, "sock", None)
+            if expired.is_set():
+                raise NetError("timeout", host)
             resp = conn.getresponse()
             status = resp.status
             resp_headers = {k.lower(): v for k, v in resp.getheaders()}
@@ -190,18 +226,21 @@ def request(method, url, headers=None, body=None, auth=None, scope=None,
                     method, body = "GET", None
                 continue
             data = resp.read(max_bytes + 1)
+            if expired.is_set():
+                raise NetError("timeout", host)
             if len(data) > max_bytes:
                 raise NetError("response_too_large", host)
             return Response(status, resp_headers, data, url)
         except NetError:
             raise
-        except ssl.SSLError as exc:
-            raise NetError("tls_error", str(exc))
-        except (socket.timeout, TimeoutError):
-            raise NetError("timeout", host)
         except (OSError, http.client.HTTPException) as exc:
+            if expired.is_set() or isinstance(exc, (socket.timeout, TimeoutError)):
+                raise NetError("timeout", host)
+            if isinstance(exc, ssl.SSLError):
+                raise NetError("tls_error", str(exc))
             raise NetError("network", str(exc))
         finally:
+            watchdog.cancel()
             conn.close()
     raise NetError("too_many_redirects", _host_detail(url))
 

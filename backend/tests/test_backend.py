@@ -122,6 +122,71 @@ class RedirectTests(unittest.TestCase):
             net.request("GET", "https://a.example.com/", auth="Basic x")
         self.assertEqual(ctx.exception.code, "insecure_url")
 
+    def test_body_not_replayed_off_scope(self):
+        FakeConn.routes = {
+            ("PUT", "dav.example.com", "/cal/e.ics"): (307, {"Location": "https://evil.example/e.ics"}, ""),
+            ("PUT", "evil.example", "/e.ics"): (201, {}, ""),
+        }
+        with self.assertRaises(net.NetError) as ctx:
+            net.request("PUT", "https://dav.example.com/cal/e.ics", body="BEGIN:VCALENDAR", auth="Basic x")
+        self.assertEqual(ctx.exception.code, "cross_origin_redirect")
+        self.assertEqual([h for _, h, _, _ in FakeConn.seen], ["dav.example.com"])
+
+    def test_body_follows_redirect_inside_scope(self):
+        FakeConn.routes = {
+            ("PROPFIND", "caldav.icloud.com", "/"): (301, {"Location": "https://p42-caldav.icloud.com/"}, ""),
+            ("PROPFIND", "p42-caldav.icloud.com", "/"): (207, {}, "ok"),
+        }
+        resp = net.request("PROPFIND", "https://caldav.icloud.com/", body="<x/>", auth="Basic x")
+        self.assertEqual(resp.status, 207)
+
+    def test_see_other_drops_body_and_may_leave_scope(self):
+        FakeConn.routes = {
+            ("POST", "a.example.com", "/"): (303, {"Location": "https://b.example.org/done"}, ""),
+            ("GET", "b.example.org", "/done"): (200, {}, "ok"),
+        }
+        resp = net.request("POST", "https://a.example.com/", body="x=1")
+        self.assertEqual(resp.status, 200)
+
+    def test_overall_deadline_cuts_stalled_response(self):
+        import threading
+
+        class Sock:
+            def __init__(self):
+                self.cut = threading.Event()
+
+            def shutdown(self, how):
+                self.cut.set()
+
+        class Dripping:
+            status = 200
+
+            def __init__(self, sock):
+                self.sock = sock
+
+            def getheaders(self):
+                return []
+
+            def read(self, n=-1):
+                # A server sending a byte now and then: never idle long
+                # enough for the socket timeout, only the deadline stops it.
+                self.sock.cut.wait(5)
+                return b""
+
+        class SlowConn(FakeConn):
+            def request(self, method, path, body=None, headers=None):
+                self.sock = Sock()
+
+            def getresponse(self):
+                return Dripping(self.sock)
+
+        with mock.patch("http.client.HTTPSConnection", SlowConn):
+            start = time.monotonic()
+            with self.assertRaises(net.NetError) as ctx:
+                net.request("GET", "https://a.example.com/", deadline=0.2)
+        self.assertEqual(ctx.exception.code, "timeout")
+        self.assertLess(time.monotonic() - start, 2)
+
     def test_size_cap(self):
         FakeConn.routes = {("GET", "a.example.com", "/"): (200, {}, b"x" * 100)}
         with self.assertRaises(net.NetError) as ctx:

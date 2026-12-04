@@ -35,7 +35,9 @@ API = "https://www.googleapis.com/calendar/v3"
 SCOPE_EVENTS = "https://www.googleapis.com/auth/calendar.events"
 SCOPE_LIST = "https://www.googleapis.com/auth/calendar.calendarlist.readonly"
 SCOPES = SCOPE_EVENTS + " " + SCOPE_LIST
-API_SCOPE = "googleapis.com"
+# Bearer tokens go to the Calendar API host only (not to every *.googleapis.com
+# host, some of which serve user content).
+API_SCOPE = net.Scope(API)
 LOGIN_TIMEOUT = 300
 MAX_PAGES = 40
 MAX_CLIENT_FILE = 64 * 1024

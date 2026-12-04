@@ -204,7 +204,7 @@ class GoogleEngineTests(IsolatedDirs):
     def setUp(self):
         super().setUp()
         FakeConn.routes = google_routes()
-        conn = mock.patch("http.client.HTTPSConnection", GoogleConn)
+        conn = mock.patch.object(net, "Connection", GoogleConn)
         conn.start()
         self.addCleanup(conn.stop)
         auth = mock.patch.object(google, "authorize", lambda *a, **kw: dict(TOKENS))

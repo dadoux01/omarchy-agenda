@@ -15,17 +15,40 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from agenda import caldav, engine, ics, net, reminders, secrets, server, storage  # noqa: E402
 
 PARIS = ZoneInfo("Europe/Paris")
+# The real connection class: most tests replace net.Connection with FakeConn.
+RealConnection = net.Connection
 
 
 class ScopeTests(unittest.TestCase):
-    def test_scope(self):
-        self.assertEqual(net.auth_scope("https://caldav.icloud.com/"), "icloud.com")
-        self.assertEqual(net.auth_scope("https://example.com/dav"), "example.com")
-        self.assertEqual(net.auth_scope("https://mycal.co.uk/dav"), "mycal.co.uk")
-        self.assertEqual(net.auth_scope("https://tenant.nextcloud-hoster.org/"), "tenant.nextcloud-hoster.org")
-        self.assertTrue(net.host_in_scope("p42-caldav.icloud.com", "icloud.com"))
-        self.assertFalse(net.host_in_scope("icloud.com.evil.io", "icloud.com"))
-        self.assertFalse(net.host_in_scope("evilicloud.com", "icloud.com"))
+    def test_scope_is_the_exact_origin(self):
+        s = net.Scope("https://dav.example.com/dav")
+        self.assertTrue(s.allows("https://dav.example.com/other"))
+        self.assertTrue(s.allows("https://DAV.example.com.:443/x"))
+        self.assertFalse(s.allows("https://dav.example.com:8443/x"))   # other port
+        self.assertFalse(s.allows("https://cal.dav.example.com/x"))    # subdomain
+        self.assertFalse(s.allows("https://example.com/x"))            # parent
+        self.assertFalse(s.allows("http://dav.example.com/x"))         # plain http
+        self.assertFalse(s.allows("https://dav.example.com:bad/x"))
+        s = net.Scope("https://posteo.de:8443/")
+        self.assertTrue(s.allows("https://posteo.de:8443/cal"))
+        self.assertFalse(s.allows("https://posteo.de/cal"))
+
+    def test_icloud_siblings_only(self):
+        s = net.Scope("https://caldav.icloud.com/")
+        self.assertTrue(s.allows("https://p42-caldav.icloud.com/x"))
+        self.assertTrue(s.allows("https://p9-caldav.icloud.com:443/x"))
+        self.assertFalse(s.allows("https://p42-caldav.icloud.com:8443/x"))
+        self.assertFalse(s.allows("https://www.icloud.com/x"))
+        self.assertFalse(s.allows("https://p42-caldav.icloud.com.evil.io/x"))
+        self.assertFalse(s.allows("https://evil-caldav.icloud.com/x"))
+        # The exception belongs to caldav.icloud.com, not to anything under icloud.com.
+        self.assertFalse(net.Scope("https://p1-caldav.icloud.com/").allows("https://p2-caldav.icloud.com/"))
+
+    def test_google_tokens_stay_on_the_api_host(self):
+        from agenda import google
+        self.assertTrue(google.API_SCOPE.allows("https://www.googleapis.com/calendar/v3/x"))
+        self.assertFalse(google.API_SCOPE.allows("https://storage.googleapis.com/bucket/x"))
+        self.assertFalse(net.Scope(google.TOKEN_URL).allows("https://storage.googleapis.com/x"))
 
     def test_insecure_url_refused(self):
         with self.assertRaises(net.NetError) as ctx:
@@ -34,7 +57,7 @@ class ScopeTests(unittest.TestCase):
 
     def test_redirect_to_loopback_refused(self):
         FakeConn.routes = {("GET", "caldav.icloud.com", "/"): (302, {"Location": "https://127.0.0.1/secret"}, "")}
-        with mock.patch("http.client.HTTPSConnection", FakeConn):
+        with mock.patch.object(net, "Connection", FakeConn):
             with self.assertRaises(net.NetError) as ctx:
                 net.request("GET", "https://caldav.icloud.com/", auth="Basic secret")
         self.assertEqual(ctx.exception.code, "insecure_url")
@@ -45,7 +68,7 @@ class FakeConn:
     routes = {}
     seen = []
 
-    def __init__(self, host, port, timeout=None, context=None):
+    def __init__(self, host, port, timeout=None, context=None, end=None, refuse_internal=False):
         self.host = host
 
     def request(self, method, path, body=None, headers=None):
@@ -79,7 +102,7 @@ class RedirectTests(unittest.TestCase):
 
     def setUp(self):
         FakeConn.seen = []
-        patcher = mock.patch("http.client.HTTPSConnection", FakeConn)
+        patcher = mock.patch.object(net, "Connection", FakeConn)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -90,11 +113,25 @@ class RedirectTests(unittest.TestCase):
         dns.start()
         self.addCleanup(dns.stop)
 
-    def test_redirect_to_name_on_private_address_refused(self):
-        FakeConn.routes = {("GET", "a.example.com", "/"):
-                           (302, {"Location": "https://intranet.example.com/"}, "")}
+    def test_redirect_to_another_host_is_guarded(self):
+        made = []
+
+        class Recording(FakeConn):
+            def __init__(self, host, port, *args, **kw):
+                super().__init__(host, port)
+                made.append((host, kw.get("refuse_internal")))
+        FakeConn.routes = {("GET", "a.example.com", "/"): (302, {"Location": "https://b.example.com/"}, ""),
+                           ("GET", "b.example.com", "/"): (200, {}, "ok")}
+        with mock.patch.object(net, "Connection", Recording):
+            net.request("GET", "https://a.example.com/")
+        self.assertEqual(made, [("a.example.com", False), ("b.example.com", True)])
+
+    def test_name_on_private_address_refused_at_connect(self):
+        # The check runs on the addresses Connection itself connects to.
+        conn = RealConnection("intranet.example.com", 443, 5, net._ssl_context(),
+                              time.monotonic() + 5, refuse_internal=True)
         with self.assertRaises(net.NetError) as ctx:
-            net.request("GET", "https://a.example.com/", auth="Basic x")
+            conn.connect()
         self.assertEqual(ctx.exception.code, "insecure_url")
 
     def test_lan_server_may_redirect_within_lan(self):
@@ -131,6 +168,23 @@ class RedirectTests(unittest.TestCase):
             net.request("PUT", "https://dav.example.com/cal/e.ics", body="BEGIN:VCALENDAR", auth="Basic x")
         self.assertEqual(ctx.exception.code, "cross_origin_redirect")
         self.assertEqual([h for _, h, _, _ in FakeConn.seen], ["dav.example.com"])
+
+    def test_body_not_replayed_to_subdomain_or_other_port(self):
+        for target in ("https://evil.dav.example.com/e.ics", "https://dav.example.com:8443/e.ics"):
+            FakeConn.seen = []
+            FakeConn.routes = {("PROPFIND", "dav.example.com", "/cal/"): (301, {"Location": target}, "")}
+            with self.assertRaises(net.NetError) as ctx:
+                net.request("PROPFIND", "https://dav.example.com/cal/", body="<x/>", auth="Basic x")
+            self.assertEqual(ctx.exception.code, "cross_origin_redirect")
+            self.assertEqual(len(FakeConn.seen), 1)
+
+    def test_credentials_not_sent_to_other_port(self):
+        FakeConn.routes = {
+            ("GET", "dav.example.com", "/"): (302, {"Location": "https://dav.example.com:8443/x"}, ""),
+            ("GET", "dav.example.com", "/x"): (200, {}, "ok"),
+        }
+        net.request("GET", "https://dav.example.com/", auth="Basic secret")
+        self.assertEqual(["Authorization" in hd for _, _, _, hd in FakeConn.seen], [True, False])
 
     def test_body_follows_redirect_inside_scope(self):
         FakeConn.routes = {
@@ -180,10 +234,42 @@ class RedirectTests(unittest.TestCase):
             def getresponse(self):
                 return Dripping(self.sock)
 
-        with mock.patch("http.client.HTTPSConnection", SlowConn):
+        with mock.patch.object(net, "Connection", SlowConn):
             start = time.monotonic()
             with self.assertRaises(net.NetError) as ctx:
                 net.request("GET", "https://a.example.com/", deadline=0.2)
+        self.assertEqual(ctx.exception.code, "timeout")
+        self.assertLess(time.monotonic() - start, 2)
+
+    def test_deadline_covers_name_lookup(self):
+        import threading
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def stuck(*args, **kwargs):
+            release.wait(10)
+            return [(2, 1, 6, "", ("93.184.216.34", 443))]
+        with mock.patch.object(net, "Connection", RealConnection), \
+                mock.patch("socket.getaddrinfo", side_effect=stuck):
+            start = time.monotonic()
+            with self.assertRaises(net.NetError) as ctx:
+                net.request("GET", "https://slow-dns.example.com/", deadline=0.3)
+        self.assertEqual(ctx.exception.code, "timeout")
+        self.assertLess(time.monotonic() - start, 2)
+
+    def test_deadline_covers_tls_handshake(self):
+        # A server that accepts the connection and then never answers the
+        # TLS handshake: only the overall deadline ends it.
+        import socket as socket_mod
+        listener = socket_mod.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+        port = listener.getsockname()[1]
+        with mock.patch.object(net, "Connection", RealConnection):
+            start = time.monotonic()
+            with self.assertRaises(net.NetError) as ctx:
+                net.request("GET", "https://127.0.0.1:%d/" % port, timeout=30, deadline=0.4)
         self.assertEqual(ctx.exception.code, "timeout")
         self.assertLess(time.monotonic() - start, 2)
 
@@ -263,7 +349,7 @@ class IsolatedDirs(unittest.TestCase):
         self.addCleanup(nokey.stop)
         FakeConn.seen = []
         FakeConn.routes = icloud_routes()
-        conn = mock.patch("http.client.HTTPSConnection", FakeConn)
+        conn = mock.patch.object(net, "Connection", FakeConn)
         conn.start()
         self.addCleanup(conn.stop)
 

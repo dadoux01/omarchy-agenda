@@ -41,12 +41,20 @@ symlink, or in a directory owned by another user.
 
 - **https only**, TLS 1.2 or newer, with certificates checked against the
   system trust store.
-- **Credentials stay in their domain.** Redirects are followed by hand. A
-  password is attached only to the configured host and its own domain
-  (`caldav.icloud.com` → `*.icloud.com`), never to a host a redirect points
-  to elsewhere, and never over plain http.
-- **Bounded:** every request has a timeout (12 s for reads, 15 s for writes,
-  20 s for a calendar download) and responses over 10 MB are refused.
+- **Credentials stay on their origin.** Redirects are followed by hand. A
+  password, a token or a request body goes only to the configured https
+  host and port, never to another host, port or subdomain a redirect points
+  to, and never over plain http. The one exception is iCloud, which serves
+  each account from a regional host: `caldav.icloud.com` may hand on to
+  `pNN-caldav.icloud.com`, and nothing else. Google tokens go only to
+  `oauth2.googleapis.com` and `www.googleapis.com`.
+- **No detour to your network:** a public server cannot redirect a request
+  to a local or private address. The addresses actually connected to are
+  checked, not a separate lookup.
+- **Bounded:** every request has one overall deadline covering the name
+  lookup, the connection, the TLS handshake, sending and reading, across all
+  redirects (3 × the per-step timeout of 12 s for reads, 15 s for writes,
+  20 s for a calendar download). Responses over 10 MB are refused.
 - **Safe writes:** a delete or change sends `If-Match` with the version you
   saw, so it never overwrites a change made elsewhere. A new event is
   created with `If-None-Match: *`, so it never replaces an existing one.

@@ -45,14 +45,23 @@ autre utilisateur.
 
 - **https uniquement**, en TLS 1.2 ou plus récent, avec vérification des
   certificats par le magasin de confiance du système.
-- **Les identifiants restent dans leur domaine.** Les redirections sont
-  suivies à la main. Un mot de passe n'est joint qu'à l'hôte configuré et à
-  son propre domaine (`caldav.icloud.com` → `*.icloud.com`). Il n'est jamais
-  envoyé à un hôte vers lequel une redirection pointe ailleurs, ni en http
-  simple.
-- **Limites :** chaque requête a un délai maximal (12 s en lecture, 15 s en
-  écriture, 20 s pour télécharger un calendrier), et les réponses de plus de
-  10 Mo sont refusées.
+- **Les identifiants restent sur leur origine.** Les redirections sont
+  suivies à la main. Un mot de passe, un jeton ou le corps d'une requête ne
+  part que vers l'hôte et le port https configurés, jamais vers un autre
+  hôte, port ou sous-domaine désigné par une redirection, ni en http simple.
+  Seule exception : iCloud, qui sert chaque compte depuis un hôte régional,
+  donc `caldav.icloud.com` peut renvoyer vers `pNN-caldav.icloud.com`, et
+  rien d'autre. Les jetons Google ne vont qu'à `oauth2.googleapis.com` et
+  `www.googleapis.com`.
+- **Pas de détour par ton réseau :** un serveur public ne peut pas
+  rediriger une requête vers une adresse locale ou privée. Ce sont les
+  adresses réellement contactées qui sont vérifiées, pas une résolution à
+  part.
+- **Limites :** chaque requête a un délai global qui couvre la résolution
+  du nom, la connexion, la négociation TLS, l'envoi et la lecture, sur
+  toutes les redirections (3 × le délai par étape : 12 s en lecture, 15 s
+  en écriture, 20 s pour télécharger un calendrier). Les réponses de plus
+  de 10 Mo sont refusées.
 - **Écritures sûres :** une suppression ou une modification envoie
   `If-Match` avec la version que tu as vue, donc elle n'écrase jamais une
   modification faite ailleurs. Un nouvel événement est créé avec

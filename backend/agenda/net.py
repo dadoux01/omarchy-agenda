@@ -5,18 +5,21 @@ whatever host the redirect names. That is the wrong default for a client
 holding calendar passwords, so redirects are followed here by hand:
 
 * only https:// is ever contacted;
-* credentials are attached only to hosts inside the account's scope (the
-  configured server's own domain, e.g. *.icloud.com for caldav.icloud.com);
+* credentials are attached only inside the account's scope: the configured
+  origin itself (exact host and port), plus the few provider hosts named in
+  SIBLING_HOSTS (iCloud's regional pNN-caldav.icloud.com);
 * a request with a body, or any method but GET/HEAD, follows a redirect
-  only to a host inside that same scope, so a CalDAV body or a login form
-  is never replayed to another origin;
-* responses are capped in size, every socket operation has a timeout, and
-  the whole exchange (redirects included) has an overall deadline after
-  which the connection is cut, so a stalled server cannot hold the worker.
+  only inside that same scope, so a CalDAV body or a login form is never
+  replayed to another origin;
+* responses are capped in size, and the whole exchange has one deadline:
+  name lookup, connection, TLS handshake, sending and reading, across every
+  redirect. Past it the connection is cut, so neither a slow resolver nor a
+  stalled server can hold the request worker.
 """
 
 import http.client
 import ipaddress
+import re
 import socket
 import ssl
 import threading
@@ -30,21 +33,14 @@ MAX_REDIRECTS = 5
 REDIRECT_CODES = (301, 302, 303, 307, 308)
 SAFE_METHODS = ("GET", "HEAD")
 
-# Multi-host provider domains whose per-user regional endpoints live under
-# subdomains (e.g. caldav.icloud.com -> p42-caldav.icloud.com).
-MULTI_HOST_SCOPES = (
-    "icloud.com",
-    "googleapis.com",
-    "googleusercontent.com",
-    "yahoo.com",
-    "fastmail.com",
-    "zoho.com",
-    "zoho.eu",
-    "mailbox.org",
-    "gmx.net",
-    "gmx.com",
-    "web.de",
-)
+# The only hosts a configured origin may hand credentials and request bodies
+# on to: providers known to serve one account from regional hosts. Each entry
+# is the configured host and the exact pattern of its siblings (port 443).
+SIBLING_HOSTS = {
+    # iCloud discovery answers from caldav.icloud.com, then points the
+    # account at its partition, e.g. p42-caldav.icloud.com.
+    "caldav.icloud.com": re.compile(r"^p[0-9]{1,3}-caldav\.icloud\.com$"),
+}
 
 
 class NetError(Exception):
@@ -71,19 +67,41 @@ class Response:
         return self.body.decode("utf-8", errors="replace")
 
 
-def auth_scope(url):
-    """The domain credentials for `url` may be sent to.
+def _origin(url):
+    """(scheme, host, port) of `url`, or None when it has no usable origin."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port or 443
+    except ValueError:
+        return None
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host:
+        return None
+    return parts.scheme.lower(), host, port
 
-    Known multi-host providers (e.g. caldav.icloud.com -> icloud.com) allow
-    sibling endpoints under the provider domain; all other hosts stay exact
-    so sibling tenants on shared hosting or public-suffix domains cannot steal
-    credentials on redirect.
-    """
-    host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
-    for suffix in MULTI_HOST_SCOPES:
-        if host == suffix or host.endswith("." + suffix):
-            return suffix
-    return host
+
+class Scope:
+    """Where the credentials and request bodies of one account may go: the
+    https origin it was configured with (exact host and port), plus that
+    host's SIBLING_HOSTS on port 443. Nothing else, not even subdomains."""
+
+    def __init__(self, url):
+        origin = _origin(url)
+        self.host = origin[1] if origin else ""
+        self.port = origin[2] if origin else 0
+        self.siblings = SIBLING_HOSTS.get(self.host)
+
+    def allows(self, url):
+        origin = _origin(url)
+        if not origin or not self.host or origin[0] != "https":
+            return False
+        _, host, port = origin
+        if host == self.host and port == self.port:
+            return True
+        return self.siblings is not None and port == 443 and bool(self.siblings.match(host))
+
+    def __repr__(self):
+        return "Scope(%s:%d)" % (self.host, self.port)
 
 
 def _host_detail(url):
@@ -95,33 +113,17 @@ def _is_internal_ip(ip):
             or ip.is_multicast or ip.is_reserved or ip.is_unspecified)
 
 
-def _is_internal_host(host, resolve=False):
-    """True for a host on the local machine or network.
-
-    With `resolve`, a name is looked up too, so a public name pointing at a
-    private address counts. That is best effort: the lookup is not pinned
-    for the connection that follows.
-    """
+def _is_internal_host(host):
+    """True for a name or literal address on the local machine or network.
+    Names are not looked up here: Connection checks the addresses it
+    actually connects to."""
     h = (host or "").strip("[]").lower().rstrip(".")
     if not h or h == "localhost" or h.endswith(".localhost") or h.endswith(".local"):
         return True
     try:
         return _is_internal_ip(ipaddress.ip_address(h))
     except ValueError:
-        pass
-    if not resolve:
         return False
-    try:
-        infos = socket.getaddrinfo(h, 443, type=socket.SOCK_STREAM)
-    except (OSError, UnicodeError):
-        return False  # the connection will fail on its own
-    for info in infos:
-        try:
-            if _is_internal_ip(ipaddress.ip_address(info[4][0].split("%", 1)[0])):
-                return True
-        except ValueError:
-            continue
-    return False
 
 
 def _clean_headers(headers):
@@ -134,32 +136,106 @@ def _clean_headers(headers):
     return out
 
 
-def host_in_scope(host, scope):
-    host = (host or "").lower().rstrip(".")
-    scope = (scope or "").lower().rstrip(".")
-    if not host or not scope:
-        return False
-    return host == scope or host.endswith("." + scope)
-
-
 def _ssl_context():
     ctx = ssl.create_default_context()
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     return ctx
 
 
+def _resolve(host, port, wait):
+    """getaddrinfo() cannot be interrupted, so it runs on its own thread and
+    is waited for no longer than the deadline allows. A lookup that outlives
+    the wait finishes in the background and is discarded."""
+    box = {}
+
+    def run():
+        try:
+            box["infos"] = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except (OSError, UnicodeError) as exc:
+            box["error"] = exc
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(wait)
+    if thread.is_alive():
+        raise NetError("timeout", host)
+    if "error" in box:
+        raise NetError("network", str(box["error"]))
+    return box["infos"]
+
+
+class Connection(http.client.HTTPSConnection):
+    """An HTTPSConnection whose connect() keeps to the request's deadline.
+
+    The name lookup is bounded by the time left, the TCP connect gets at most
+    that time too, and the socket is exposed as `self.sock` before the TLS
+    handshake, so the request's watchdog can cut a handshake, a send or a
+    read that drags on. With `refuse_internal`, the addresses actually
+    connected to are checked, so a name that resolves to a local address is
+    refused even if it changes between lookups.
+    """
+
+    def __init__(self, host, port, timeout, context, end, refuse_internal=False):
+        super().__init__(host, port, timeout=timeout, context=context)
+        self._tls_context = context
+        self._end = end
+        self._refuse_internal = refuse_internal
+
+    def _left(self):
+        left = self._end - time.monotonic()
+        if left <= 0:
+            raise NetError("timeout", self.host)
+        return left
+
+    def connect(self):
+        infos = _resolve(self.host, self.port, self._left())
+        if self._refuse_internal:
+            for info in infos:
+                try:
+                    ip = ipaddress.ip_address(info[4][0].split("%", 1)[0])
+                except ValueError:
+                    continue
+                if _is_internal_ip(ip):
+                    raise NetError("insecure_url", self.host)
+        last = None
+        sock = None
+        for family, type_, proto, _, addr in infos[:6]:
+            sock = socket.socket(family, type_, proto)
+            self.sock = sock
+            try:
+                sock.settimeout(min(self.timeout, self._left()))
+                sock.connect(addr)
+                break
+            except NetError:
+                sock.close()
+                self.sock = None
+                raise
+            except OSError as exc:
+                sock.close()
+                self.sock = sock = None
+                last = exc
+        if sock is None:
+            raise last or OSError("no address for " + self.host)
+        tls = self._tls_context.wrap_socket(sock, server_hostname=self.host,
+                                            do_handshake_on_connect=False)
+        self.sock = tls
+        tls.settimeout(min(self.timeout, self._left()))
+        tls.do_handshake()
+        tls.settimeout(self.timeout)
+
+
 def request(method, url, headers=None, body=None, auth=None, scope=None,
             timeout=12, max_bytes=MAX_RESPONSE_BYTES, deadline=None):
     """Send one request, following redirects under the rules above.
 
-    `auth` is a full Authorization header value. `scope` defaults to the
-    scope of the first URL. `timeout` bounds each socket operation;
-    `deadline` (seconds, default 3 x timeout) bounds the whole exchange.
+    `auth` is a full Authorization header value. `scope` (a Scope) defaults
+    to the origin of the first URL. `timeout` bounds each socket operation;
+    `deadline` (seconds, default 3 x timeout) bounds the whole exchange,
+    name lookups and connections included.
     """
     if isinstance(body, str):
         body = body.encode("utf-8")
     if scope is None:
-        scope = auth_scope(url)
+        scope = Scope(url)
     ctx = _ssl_context()
     end = time.monotonic() + (deadline if deadline else 3 * timeout)
 
@@ -168,17 +244,17 @@ def request(method, url, headers=None, body=None, auth=None, scope=None,
     # not send the request (and its credentials) there.
     initial_internal = _is_internal_host(initial_host)
     for hop in range(MAX_REDIRECTS + 1):
-        parts = urllib.parse.urlsplit(url)
-        if parts.scheme != "https" or not parts.hostname:
+        origin = _origin(url)
+        if not origin or origin[0] != "https":
             raise NetError("insecure_url", _host_detail(url))
-        host = parts.hostname
-        if (hop > 0 and not initial_internal and host.lower() != initial_host
-                and _is_internal_host(host, resolve=True)):
+        _, host, port = origin
+        parts = urllib.parse.urlsplit(url)
+        guard = hop > 0 and not initial_internal and host != initial_host
+        if guard and _is_internal_host(host):
             raise NetError("insecure_url", host)
         sensitive = body is not None or method.upper() not in SAFE_METHODS
-        if hop > 0 and sensitive and not host_in_scope(host, scope):
+        if hop > 0 and sensitive and not scope.allows(url):
             raise NetError("cross_origin_redirect", host)
-        port = parts.port or 443
         path = parts.path or "/"
         if parts.query:
             path += "?" + parts.query
@@ -186,22 +262,22 @@ def request(method, url, headers=None, body=None, auth=None, scope=None,
         send_headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}
         if headers:
             send_headers.update(_clean_headers(headers))
-        if auth and host_in_scope(host, scope):
+        if auth and scope.allows(url):
             send_headers["Authorization"] = _clean_headers({"Authorization": auth})["Authorization"]
 
         left = end - time.monotonic()
         if left <= 0:
             raise NetError("timeout", host)
-        conn = http.client.HTTPSConnection(host, port, timeout=min(timeout, left), context=ctx)
+        conn = Connection(parts.hostname, port, min(timeout, left), ctx, end, refuse_internal=guard)
         # Per-operation timeouts do not stop a server that drips a byte at a
         # time; at the deadline the watchdog shuts the socket down, which
-        # wakes any blocked read.
+        # wakes a blocked handshake, send or read. Name lookup and connect
+        # are bounded by Connection itself.
         expired = threading.Event()
-        held = {}
 
-        def cut():
+        def cut(conn=conn):
             expired.set()
-            sock = held.get("sock")
+            sock = getattr(conn, "sock", None)
             if sock is not None:
                 try:
                     sock.shutdown(socket.SHUT_RDWR)
@@ -212,7 +288,6 @@ def request(method, url, headers=None, body=None, auth=None, scope=None,
         watchdog.start()
         try:
             conn.request(method, path, body=body, headers=send_headers)
-            held["sock"] = getattr(conn, "sock", None)
             if expired.is_set():
                 raise NetError("timeout", host)
             resp = conn.getresponse()

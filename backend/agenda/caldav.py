@@ -114,7 +114,7 @@ class Client:
     def __init__(self, base_url, username, password):
         self.base_url = base_url
         self.auth = basic_auth(username, password)
-        self.scope = net.auth_scope(base_url)
+        self.scope = net.Scope(base_url)
 
     def call(self, method, url, body=None, depth=None, headers=None, ok=(200, 201, 204, 207),
              timeout=12):
@@ -132,8 +132,7 @@ class Client:
 
     def _scoped_url(self, base, href):
         target = urllib.parse.urljoin(base, href)
-        parts = urllib.parse.urlsplit(target)
-        if parts.scheme != "https" or not net.host_in_scope(parts.hostname or "", self.scope):
+        if not self.scope.allows(target):
             return ""
         return target
 
